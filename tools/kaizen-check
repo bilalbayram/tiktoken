@@ -1,0 +1,337 @@
+#!/bin/sh
+# Fast, deterministic, zero-Python mechanical hygiene gate (POSIX sh + awk + git).
+# Modeled on anomalyco/blood's tools/kaizen-check.
+set -eu
+
+ROOT="${KAIZEN_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "$ROOT"
+
+FAIL=0
+WARN=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    FAIL=$((FAIL + 1))
+}
+
+warn() {
+    printf 'WARN: %s\n' "$1" >&2
+    WARN=$((WARN + 1))
+}
+
+# Enumerate tracked files (plus non-ignored untracked when inside a git repo).
+list_files() {
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        {
+            git ls-files
+            git ls-files --others --exclude-standard
+        } | LC_ALL=C sort -u
+    else
+        find . -type f -not -path './.git/*' -not -path './.blood/*' | sed 's|^\./||' | LC_ALL=C sort -u
+    fi
+}
+
+FILES=$(list_files)
+
+# ----------------------------------------------------------------------------
+# Gate 1: Junk, sidecar, and retired Rust/PyO3 files
+# ----------------------------------------------------------------------------
+for f in $FILES; do
+    base=$(basename "$f")
+    case "$base" in
+        ._*|.DS_Store|Cargo.toml|Cargo.lock|*.rs)
+            fail "retired or junk file tracked: $f"
+            ;;
+    esac
+done
+
+# ----------------------------------------------------------------------------
+# Gate 2: Zero local absolute home-directory path leaks
+# ----------------------------------------------------------------------------
+LEAK_AWK='
+BEGIN {
+    u = "/" "Users/"
+    h = "/" "home/"
+}
+{
+    if (index($0, u) > 0 || index($0, h) > 0) {
+        printf "%s:%d: local absolute path leak\n", FILENAME, FNR
+        bad = 1
+    }
+}
+END { exit bad }
+'
+for f in $FILES; do
+    [ -f "$f" ] || continue
+    case "$f" in
+        *.svg|*.png|*.jpg|*.gif|*.ico|*.woff*|*.a|*.so|*.dylib) continue ;;
+    esac
+    out=$(awk "$LEAK_AWK" "$f" 2>/dev/null || true)
+    if [ -n "$out" ]; then
+        fail "$out"
+    fi
+done
+
+# ----------------------------------------------------------------------------
+# Gate 3: Zero `unsafe`, zero `.copy()`, and explicit pub/priv in `.blood`
+# ----------------------------------------------------------------------------
+BLOOD_GATE_AWK='
+function strip_line(s,    out, i, n, ch, in_str, esc) {
+    out = ""
+    in_str = 0
+    esc = 0
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (in_str) {
+            if (esc) { esc = 0 }
+            else if (ch == "\\") { esc = 1 }
+            else if (ch == "\"") { in_str = 0 }
+            out = out " "
+        } else {
+            if (ch == "/" && substr(s, i + 1, 1) == "/") {
+                break
+            }
+            if (ch == "\"") {
+                in_str = 1
+                out = out " "
+            } else {
+                out = out ch
+            }
+        }
+    }
+    return out
+}
+{
+    clean = strip_line($0)
+    if (clean ~ /(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|$)/) {
+        printf "%s:%d: banned keyword `unsafe`\n", FILENAME, FNR
+        bad = 1
+    }
+    if (clean ~ /\.copy[ \t]*\(/) {
+        printf "%s:%d: retired `.copy()` (use `.clone()` or `.to_owned()`)\n", FILENAME, FNR
+        bad = 1
+    }
+    # Enforce explicit pub/priv on top-level item declarations in non-test files.
+    if (FILENAME !~ /_tests\.blood$/ && FILENAME !~ /package\.blood$/ && FILENAME !~ /workspace\.blood$/) {
+        if (clean ~ /^(fn|struct|enum|const|type|trait|service|layer|bundle)[ \t]/) {
+            printf "%s:%d: bare top-level item (declare explicit `pub` or `priv`)\n", FILENAME, FNR
+            bad = 1
+        }
+    }
+}
+END { exit bad }
+'
+for f in $FILES; do
+    [ -f "$f" ] || continue
+    case "$f" in
+        *.blood)
+            out=$(awk "$BLOOD_GATE_AWK" "$f" 2>/dev/null || true)
+            if [ -n "$out" ]; then
+                fail "$out"
+            fi
+            ;;
+    esac
+done
+
+# ----------------------------------------------------------------------------
+# Gate 4 & 5: Zero back-compat slop & 30-day expiry tag enforcement
+# ----------------------------------------------------------------------------
+TODAY="${KAIZEN_TODAY:-$(date -u +%Y-%m-%d)}"
+COMPAT_AWK='
+function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+    if (m <= 2) { y -= 1 }
+    era = int((y >= 0 ? y : y - 399) / 400)
+    yoe = y - era * 400
+    doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+}
+function parse_date(s,    a) {
+    if (split(s, a, "-") != 3) return -999999999
+    if (a[2] + 0 < 1 || a[2] + 0 > 12 || a[3] + 0 < 1 || a[3] + 0 > 31) return -999999999
+    return days_from_civil(a[1] + 0, a[2] + 0, a[3] + 0)
+}
+BEGIN {
+    today_days = parse_date(TODAY)
+    dep_at = "@" "deprecated"
+    slop1 = "compat" " shim"
+    slop2 = "legacy" " alias"
+    slop3 = "backwards" " compat"
+}
+{
+    line = $0
+    low = tolower(line)
+    # Check any expires: YYYY-MM-DD tag
+    if (match(line, /expires:[ \t]*[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) {
+        tag = substr(line, RSTART, RLENGTH)
+        sub(/^expires:[ \t]*/, "", tag)
+        d = parse_date(tag)
+        if (d < today_days) {
+            printf "%s:%d: expired tag (%s < %s)\n", FILENAME, FNR, tag, TODAY
+            bad = 1
+        } else if (d > today_days + 30) {
+            printf "%s:%d: expiry > 30 days (%s vs %s)\n", FILENAME, FNR, tag, TODAY
+            bad = 1
+        }
+    }
+    # Check back-compat slop unless carrying escape hatch
+    if (index(line, dep_at) > 0 || index(low, slop1) > 0 || index(low, slop2) > 0 || index(low, slop3) > 0) {
+        if (index(line, "kaizen:allow-compat") == 0 && line !~ /compat:[ \t]*expires:[ \t]*[0-9]{4}-[0-9]{2}-[0-9]{2}[ \t]+\(#[0-9]+\)/) {
+            printf "%s:%d: banned back-compat marker without valid `compat: expires: YYYY-MM-DD (#N)`\n", FILENAME, FNR
+            bad = 1
+        }
+    }
+}
+END { exit bad }
+'
+for f in $FILES; do
+    [ -f "$f" ] || continue
+    case "$f" in
+        *.svg|*.png|*.jpg|*.gif|*.ico|*.a|*.so|*.dylib|tools/kaizen-check|tools/kaizen-check-test.sh|AGENTS.md|CHANGELOG.md|tiktoken/core.py) continue ;;
+    esac
+    out=$(awk -v TODAY="$TODAY" "$COMPAT_AWK" "$f" 2>/dev/null || true)
+    if [ -n "$out" ]; then
+        fail "$out"
+    fi
+done
+
+# ----------------------------------------------------------------------------
+# Gate 6: Monotonic docs-budget.tsv + AGENTS.md zero file:line check
+# ----------------------------------------------------------------------------
+check_tsv_sorted() {
+    tsv="$1"
+    [ -f "$tsv" ] || return 0
+    unsorted=$(awk '!/^#/ && NF > 0 { print }' "$tsv" | LC_ALL=C sort -c 2>&1 || true)
+    if [ -n "$unsorted" ]; then
+        fail "$tsv is not LC_ALL=C sorted"
+    fi
+}
+
+if [ -f "tools/docs-budget.tsv" ]; then
+    check_tsv_sorted "tools/docs-budget.tsv"
+    while IFS='	' read -r doc_path max_bytes _rest; do
+        case "$doc_path" in
+            ""|\#*) continue ;;
+        esac
+        if [ ! -f "$doc_path" ]; then
+            fail "docs-budget.tsv lists missing file: $doc_path"
+            continue
+        fi
+        actual=$(wc -c < "$doc_path" | tr -d ' ')
+        if [ "$actual" -gt "$max_bytes" ]; then
+            fail "docs-budget exceeded: $doc_path is $actual bytes (cap $max_bytes)"
+        fi
+    done < "tools/docs-budget.tsv"
+fi
+
+if [ -f "AGENTS.md" ]; then
+    agents_bytes=$(wc -c < "AGENTS.md" | tr -d ' ')
+    if [ "$agents_bytes" -gt 8192 ]; then
+        fail "AGENTS.md exceeds 8192 bytes ($agents_bytes)"
+    fi
+    fl_out=$(awk '
+        /^```/ { in_fence = !in_fence; next }
+        !in_fence && /[A-Za-z0-9_.-]+\.(blood|py|c|h|sh|toml|md):[0-9]+/ {
+            printf "%s:%d: file:line citation forbidden in AGENTS.md\n", FILENAME, FNR
+            bad = 1
+        }
+        END { exit bad }
+    ' "AGENTS.md" 2>/dev/null || true)
+    if [ -n "$fl_out" ]; then
+        fail "$fl_out"
+    fi
+fi
+
+# ----------------------------------------------------------------------------
+# Gate 7: Monotonic symbol-ratchet.tsv ("fail up, warn down")
+# ----------------------------------------------------------------------------
+if [ -f "tools/symbol-ratchet.tsv" ]; then
+    check_tsv_sorted "tools/symbol-ratchet.tsv"
+    while IFS='	' read -r sym dir cap _rest; do
+        case "$sym" in
+            ""|\#*) continue ;;
+        esac
+        [ -d "$dir" ] || continue
+        count=0
+        for f in $FILES; do
+            case "$f" in
+                "$dir"/*)
+                    [ -f "$f" ] || continue
+                    c=$(awk -v SYM="$sym" '
+                        function strip(s,    out, i, n, ch, in_str, esc) {
+                            out = ""; in_str = 0; esc = 0; n = length(s)
+                            for (i = 1; i <= n; i++) {
+                                ch = substr(s, i, 1)
+                                if (in_str) {
+                                    if (esc) { esc = 0 }
+                                    else if (ch == "\\") { esc = 1 }
+                                    else if (ch == "\"") { in_str = 0 }
+                                    out = out " "
+                                } else {
+                                    if (ch == "/" && substr(s, i + 1, 1) == "/") break
+                                    if (ch == "\"") { in_str = 1; out = out " " }
+                                    else out = out ch
+                                }
+                            }
+                            return out
+                        }
+                        {
+                            s = strip($0)
+                            while (idx = index(s, SYM)) {
+                                before = (idx > 1) ? substr(s, idx - 1, 1) : " "
+                                after = substr(s, idx + length(SYM), 1)
+                                if (before !~ /[A-Za-z0-9_]/ && after !~ /[A-Za-z0-9_]/) {
+                                    n_hits++
+                                }
+                                s = substr(s, idx + length(SYM))
+                            }
+                        }
+                        END { print n_hits + 0 }
+                    ' "$f")
+                    count=$((count + c))
+                    ;;
+            esac
+        done
+        if [ "$count" -gt "$cap" ]; then
+            fail "symbol-ratchet exceeded: '$sym' in $dir/ count=$count > cap=$cap"
+        elif [ "$count" -lt "$cap" ]; then
+            warn "symbol-ratchet lowerable: '$sym' in $dir/ count=$count < cap=$cap"
+        fi
+    done < "tools/symbol-ratchet.tsv"
+fi
+
+# ----------------------------------------------------------------------------
+# Gate 8: Folder-shape breadth check (no flat sprawl)
+# ----------------------------------------------------------------------------
+if [ -f "tools/folder-shape-ratchet.tsv" ]; then
+    check_tsv_sorted "tools/folder-shape-ratchet.tsv"
+fi
+
+dir_counts=$(printf '%s\n' $FILES | awk '
+    NF > 0 {
+        d = $0
+        if (index(d, "/") == 0) d = "."
+        else sub(/\/[^\/]+$/, "", d)
+        c[d]++
+    }
+    END {
+        for (d in c) printf "%d\t%s\n", c[d], d
+    }
+')
+printf '%s\n' "$dir_counts" | while IFS='	' read -r cnt d; do
+    [ -n "$cnt" ] || continue
+    if [ "$cnt" -gt 60 ]; then
+        printf 'FAIL: folder-shape breadth exceeded: %s has %d files (limit 60)\n' "$d" "$cnt" >&2
+        exit 1
+    elif [ "$cnt" -gt 40 ]; then
+        printf 'WARN: folder-shape breadth warning: %s has %d files (41-60)\n' "$d" "$cnt" >&2
+    fi
+done || FAIL=$((FAIL + 1))
+
+if [ "$FAIL" -gt 0 ]; then
+    printf 'kaizen-check: FAILED (%d failure(s), %d warning(s))\n' "$FAIL" "$WARN" >&2
+    exit 1
+fi
+
+printf 'kaizen-check: ok (%d warning(s))\n' "$WARN"

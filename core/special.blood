@@ -1,0 +1,71 @@
+/// Special token search via SIMD FastLitPair, SIMD Teddy, and Aho-Corasick.
+/// Replaces upstream tiktoken's giant `|` special-token regexes.
+namespace tiktoken_core
+
+/// Compiled matcher for special tokens in `CoreBPE`.
+pub enum SpecialFinder {
+    Empty
+    Single { needle: Vec<u8>, pair: regex.FastLitPair }
+    Teddy(regex.Teddy)
+    Aho(regex.AhoCorasick)
+}
+
+/// Builds the fastest literal multi-matcher for `tokens`.
+pub fn special_finder_build(tokens: Vec<str>) -> SpecialFinder {
+    let n = tokens.len()
+    if n == 0 {
+        return .Empty
+    }
+    if n == 1 {
+        let needle_bytes: Vec<u8> = std.bytes.of_str(tokens[0])
+        if needle_bytes.is_empty() {
+            return .Empty
+        }
+        let pair = regex.fast_lit_pair_new(needle_bytes)
+        return .Single { needle: move needle_bytes, pair }
+    }
+    if n <= 64 {
+        if regex.Teddy.from_strs(tokens, false) is .Some(t) {
+            return .Teddy(move t)
+        }
+    }
+    if regex.aho_build(tokens) is .Some(ac) {
+        return .Aho(move ac)
+    }
+    .Empty
+}
+
+/// Finds the earliest special token match starting at or after `from` in `hay`.
+/// Returns `Some((lo, hi))` byte offsets.
+pub fn special_finder_find_at(finder: SpecialFinder, hay: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = hay.len()
+    if from >= n { return .None }
+    match finder {
+        .Empty => .None,
+        .Single { needle, pair } => {
+            let m = needle.len()
+            if m == 0 || n - from < m { return .None }
+            let starts = n - m + 1
+            let pos = regex.fast_lit_find_from(hay, from, starts, needle, pair)
+            if pos < starts {
+                .Some((pos, pos + m))
+            } else {
+                .None
+            }
+        }
+        .Teddy(t) => {
+            if t.find_at(hay, from) is .Some(mm) {
+                .Some((mm.lo, mm.hi))
+            } else {
+                .None
+            }
+        }
+        .Aho(ac) => {
+            if ac.find_bytes_at(hay, from) is .Some(sp) {
+                .Some((sp.lo, sp.hi))
+            } else {
+                .None
+            }
+        }
+    }
+}

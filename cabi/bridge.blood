@@ -1,0 +1,446 @@
+/// Internal Blood-callable bridge helpers backing `@export("btik_*")` in `ffi.blood`.
+/// Kept separate from `@export` roots so `ffi_tests.blood` can exercise the exact C ABI
+/// wire logic (handle lifecycle, spill buffers, error codes) directly inside `blood test`.
+namespace tiktoken_cabi
+
+priv const STATUS_INVALID_HANDLE: i64 = -1
+priv const STATUS_ENCODE_ERROR: i64 = -1
+priv const STATUS_SPILLED: i64 = -2
+priv const STATUS_DECODE_KEY_ERROR: i64 = -3
+
+priv const CORE_BPE_KEY: std.hot.BoxKey<Shared<tiktoken_core.CoreBPE>> =
+    std.hot.box_key<Shared<tiktoken_core.CoreBPE>>()
+
+priv const BUSY_MAX_SPINS: u64 = 1_000_000
+
+priv fn acquire_bpe(handle: u64) -> Option<Shared<tiktoken_core.CoreBPE>> {
+    if handle == 0u64 { return .None }
+    loop (spins: u64 = 0) {
+        match std.hot.try_box_lease<Shared<tiktoken_core.CoreBPE>>(handle, CORE_BPE_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, s) = move pair
+                let cloned = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move cloned)
+            }
+            .Invalid => return .None,
+            .Busy => {
+                if spins >= BUSY_MAX_SPINS { return .None }
+                let _ = std.u64.black_box(spins)
+                continue(spins + 1)
+            }
+        }
+    }
+}
+
+priv fn retire_bpe(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    loop (spins: u64 = 0) {
+        match std.hot.try_box_lease<Shared<tiktoken_core.CoreBPE>>(handle, CORE_BPE_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, s) = move pair
+                std.hot.box_retire(move lease)
+                Shared.release(move s)
+                return true
+            }
+            .Invalid => return false,
+            .Busy => {
+                if spins >= BUSY_MAX_SPINS { return false }
+                let _ = std.u64.black_box(spins)
+                continue(spins + 1)
+            }
+        }
+    }
+}
+
+priv fn write_err(msg: str, mut err_out: [u8]) {
+    let cap = err_out.len()
+    if cap == 0 { return }
+    let src: [u8] = msg
+    let n = if src.len() < cap - 1 { src.len() } else { cap - 1 }
+    for i in 0..n {
+        err_out[i] = src[i]
+    }
+    err_out[n] = 0u8
+}
+
+priv fn emit_u32_vec(
+    move v: Vec<u32>,
+    mut out: [u32],
+    mut spill_handle: u64,
+) -> i64 {
+    let n = v.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = v[i]
+        }
+        spill_handle = 0u64
+        return n.to_i64()
+    }
+    spill_handle = std.hot.box_new<Vec<u32>>(move v)
+    STATUS_SPILLED
+}
+
+priv fn emit_u8_vec(
+    move v: Vec<u8>,
+    mut out: [u8],
+    mut spill_handle: u64,
+) -> i64 {
+    let n = v.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = v[i]
+        }
+        spill_handle = 0u64
+        return n.to_i64()
+    }
+    spill_handle = std.hot.box_new<Vec<u8>>(move v)
+    STATUS_SPILLED
+}
+
+priv fn impl_abi_version() -> u32 { 1 }
+
+priv fn impl_new(
+    vocab_blob: [u8],
+    vocab_offsets: [u32],
+    vocab_ranks: [u32],
+    special_blob: [u8],
+    special_offsets: [u32],
+    special_ranks: [u32],
+    pattern: [u8],
+    mut err_out: [u8],
+) -> u64 {
+    let pat_str = match try std.text.from_utf8_slice(pattern) {
+        .Ok(s) => s,
+        .Err(_) => {
+            write_err("Pattern is not valid UTF-8", mut err_out)
+            return 0u64
+        }
+    }
+    let blob_buf = std.bytes.Bytes.with_capacity(vocab_blob.len())
+    blob_buf.push_bytes(vocab_blob)
+    let blob = blob_buf.into_vec()
+    match try tiktoken_core.core_bpe_new(
+        move blob,
+        vocab_offsets,
+        vocab_ranks,
+        special_blob,
+        special_offsets,
+        special_ranks,
+        pat_str,
+    ) {
+        .Ok(bpe) => {
+            let shared = Shared.new(move bpe)
+            match std.hot.try_box_new_shared_with_key(move shared, CORE_BPE_KEY) {
+                .Ok(h) => h,
+                .Err(s) => {
+                    Shared.release(move s)
+                    write_err("Failed to allocate CoreBPE handle", mut err_out)
+                    0u64
+                }
+            }
+        }
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            0u64
+        }
+    }
+}
+
+priv fn impl_free(handle: u64) -> i32 {
+    if retire_bpe(handle) { 1 } else { 0 }
+}
+
+priv fn impl_u32_buf_len(buf_handle: u64) -> u64 {
+    if buf_handle == 0u64 { return 0 }
+    std.hot.try_with_box<Vec<u32>, u64>(buf_handle) { v => v.len() } ?? 0u64
+}
+
+priv fn impl_u32_buf_drain(buf_handle: u64, mut out: [u32]) -> i64 {
+    if buf_handle == 0u64 { return -1 }
+    let .Some(v) = std.hot.try_box_into_inner<Vec<u32>>(buf_handle) else { return -1 }
+    let n = v.len()
+    if n > out.len() { return -1 }
+    for i in 0..n {
+        out[i] = v[i]
+    }
+    n.to_i64()
+}
+
+priv fn impl_u32_buf_free(buf_handle: u64) -> i32 {
+    if buf_handle == 0u64 { return 0 }
+    if std.hot.try_box_drop<Vec<u32>>(buf_handle) { 1 } else { 0 }
+}
+
+priv fn impl_u8_buf_len(buf_handle: u64) -> u64 {
+    if buf_handle == 0u64 { return 0 }
+    std.hot.try_with_box<Vec<u8>, u64>(buf_handle) { v => v.len() } ?? 0u64
+}
+
+priv fn impl_u8_buf_drain(buf_handle: u64, mut out: [u8]) -> i64 {
+    if buf_handle == 0u64 { return -1 }
+    let .Some(v) = std.hot.try_box_into_inner<Vec<u8>>(buf_handle) else { return -1 }
+    let n = v.len()
+    if n > out.len() { return -1 }
+    for i in 0..n {
+        out[i] = v[i]
+    }
+    n.to_i64()
+}
+
+priv fn impl_u8_buf_free(buf_handle: u64) -> i32 {
+    if buf_handle == 0u64 { return 0 }
+    if std.hot.try_box_drop<Vec<u8>>(buf_handle) { 1 } else { 0 }
+}
+
+priv fn impl_encode_ordinary(
+    handle: u64,
+    text: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    spill_handle = 0u64
+    let .Some(shared) = acquire_bpe(handle) else {
+        write_err("Invalid CoreBPE handle", mut err_out)
+        return STATUS_INVALID_HANDLE
+    }
+    let res = shared.with { bpe => try tiktoken_core.core_bpe_encode_ordinary(bpe, text) }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            STATUS_ENCODE_ERROR
+        }
+        .Ok(v) => emit_u32_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_encode(
+    handle: u64,
+    text: [u8],
+    allowed_blob: [u8],
+    allowed_offsets: [u32],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    spill_handle = 0u64
+    let .Some(shared) = acquire_bpe(handle) else {
+        write_err("Invalid CoreBPE handle", mut err_out)
+        return STATUS_INVALID_HANDLE
+    }
+    let res: Result<Vec<u32>, tiktoken_core.EncodeError> = shared.with { bpe =>
+        let (mask, any) = tiktoken_core.core_bpe_build_allowed_mask(bpe, allowed_blob, allowed_offsets)
+        match try tiktoken_core.core_bpe_encode_with_mask(bpe, text, mask.view_of(), any) {
+            .Ok((toks, _)) => Result.Ok(move toks),
+            .Err(e) => Result.Err(e),
+        }
+    }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            STATUS_ENCODE_ERROR
+        }
+        .Ok(v) => emit_u32_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_encode_bytes(
+    handle: u64,
+    bytes: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    spill_handle = 0u64
+    let .Some(shared) = acquire_bpe(handle) else {
+        write_err("Invalid CoreBPE handle", mut err_out)
+        return STATUS_INVALID_HANDLE
+    }
+    let res = shared.with { bpe => try tiktoken_core.core_bpe_encode_bytes(bpe, bytes) }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            STATUS_ENCODE_ERROR
+        }
+        .Ok(v) => emit_u32_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_encode_single_piece(
+    handle: u64,
+    piece: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    spill_handle = 0u64
+    let .Some(shared) = acquire_bpe(handle) else {
+        write_err("Invalid CoreBPE handle", mut err_out)
+        return STATUS_INVALID_HANDLE
+    }
+    let res = shared.with { bpe => try tiktoken_core.core_bpe_encode_single_piece(bpe, piece) }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            STATUS_ENCODE_ERROR
+        }
+        .Ok(v) => emit_u32_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_encode_single_token(
+    handle: u64,
+    piece: [u8],
+    mut out_rank: u32,
+) -> i32 {
+    out_rank = 0u32
+    let .Some(shared) = acquire_bpe(handle) else { return -1 }
+    let res = shared.with { bpe => tiktoken_core.core_bpe_encode_single_token(bpe, piece) }
+    Shared.release(move shared)
+    match res {
+        .None => 0,
+        .Some(r) => {
+            out_rank = r
+            1
+        }
+    }
+}
+
+priv fn impl_encode_with_unstable(
+    handle: u64,
+    text: [u8],
+    allowed_blob: [u8],
+    allowed_offsets: [u32],
+    mut tokens_buf: u64,
+    mut comp_flat_buf: u64,
+    mut comp_off_buf: u64,
+    mut err_out: [u8],
+) -> i32 {
+    tokens_buf = 0u64
+    comp_flat_buf = 0u64
+    comp_off_buf = 0u64
+    let .Some(shared) = acquire_bpe(handle) else {
+        write_err("Invalid CoreBPE handle", mut err_out)
+        return -1
+    }
+    let res = shared.with { bpe =>
+        let (mask, any) = tiktoken_core.core_bpe_build_allowed_mask(bpe, allowed_blob, allowed_offsets)
+        try tiktoken_core.core_bpe_encode_with_unstable(bpe, text, mask.view_of(), any)
+    }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            write_err(e.message, mut err_out)
+            -1
+        }
+        .Ok(ur) => {
+            let flat: Vec<u32> = []
+            let offs: Vec<u32> = Vec.with_capacity(ur.completions.len() + 1)
+            offs.push(0u32)
+            for i in 0..ur.completions.len() {
+                let seq = ur.completions[i]
+                for j in 0..seq.len() {
+                    flat.push(seq[j])
+                }
+                offs.push(flat.len().to_u32())
+            }
+            tokens_buf = std.hot.box_new<Vec<u32>>(move ur.tokens)
+            comp_flat_buf = std.hot.box_new<Vec<u32>>(move flat)
+            comp_off_buf = std.hot.box_new<Vec<u32>>(move offs)
+            0
+        }
+    }
+}
+
+priv fn impl_decode_bytes(
+    handle: u64,
+    tokens: [u32],
+    mut out: [u8],
+    mut spill_handle: u64,
+    mut bad_token: u32,
+) -> i64 {
+    spill_handle = 0u64
+    bad_token = 0u32
+    let .Some(shared) = acquire_bpe(handle) else { return STATUS_INVALID_HANDLE }
+    let direct = shared.with { bpe => try tiktoken_core.core_bpe_decode_into_slice(bpe, tokens, mut out) }
+    match direct {
+        .Ok(.Some(written)) => {
+            Shared.release(move shared)
+            return written.to_i64()
+        }
+        .Err(e) => {
+            Shared.release(move shared)
+            bad_token = e.token
+            return STATUS_DECODE_KEY_ERROR
+        }
+        .Ok(.None) => {}
+    }
+    let res = shared.with { bpe => try tiktoken_core.core_bpe_decode_bytes(bpe, tokens) }
+    Shared.release(move shared)
+    match move res {
+        .Err(e) => {
+            bad_token = e.token
+            STATUS_DECODE_KEY_ERROR
+        }
+        .Ok(v) => emit_u8_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_decode_single(
+    handle: u64,
+    token: u32,
+    mut out: [u8],
+    mut spill_handle: u64,
+) -> i64 {
+    spill_handle = 0u64
+    let .Some(shared) = acquire_bpe(handle) else { return STATUS_INVALID_HANDLE }
+    let res: Option<Vec<u8>> = shared.with { bpe =>
+        match tiktoken_core.core_bpe_decode_single(bpe, token) {
+            .None => Option.None,
+            .Some(b) => {
+                let v: Vec<u8> = Vec.with_capacity(b.len())
+                for i in 0..b.len() { v.push(b[i]) }
+                Option.Some(move v)
+            }
+        }
+    }
+    Shared.release(move shared)
+    match move res {
+        .None => STATUS_DECODE_KEY_ERROR,
+        .Some(v) => emit_u8_vec(move v, mut out, mut spill_handle),
+    }
+}
+
+priv fn impl_token_byte_values(
+    handle: u64,
+    mut blob_buf: u64,
+    mut off_buf: u64,
+) -> i32 {
+    blob_buf = 0u64
+    off_buf = 0u64
+    let .Some(shared) = acquire_bpe(handle) else { return -1 }
+    let (blob, offs) = shared.with { bpe =>
+        let n = tiktoken_core.core_bpe_vocab_len(bpe)
+        let total = tiktoken_core.core_bpe_sorted_total_bytes(bpe)
+        let b_out: Vec<u8> = Vec.with_capacity(total)
+        let o_out: Vec<u32> = Vec.with_capacity(n + 1)
+        o_out.push(0u32)
+        for i in 0..n {
+            let b = tiktoken_core.core_bpe_sorted_token_bytes(bpe, i)
+            for j in 0..b.len() {
+                b_out.push(b[j])
+            }
+            o_out.push(b_out.len().to_u32())
+        }
+        (move b_out, move o_out)
+    }
+    Shared.release(move shared)
+    blob_buf = std.hot.box_new<Vec<u8>>(move blob)
+    off_buf = std.hot.box_new<Vec<u32>>(move offs)
+    0
+}

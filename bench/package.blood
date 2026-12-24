@@ -1,0 +1,9 @@
+Package {
+    name: "tiktoken_bench"
+    src: "."
+    entry: "tiktoken_bench.main"
+    caps: []
+    deps: [
+        Dep { name: "tiktoken_core" }
+    ]
+}

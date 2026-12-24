@@ -1,0 +1,8 @@
+# symbol<TAB>dir<TAB>cap<TAB># reason (LC_ALL=C sorted; 0-pinned anti-resurrection tripwires)
+PyO3	c_ext	0	# Blood C ABI replaces PyO3
+fancy_regex	core	0	# pkg/regex const DFA Scanner replaces fancy_regex
+regex_tls	core	0	# immutable const Scanner eliminates thread-local regex clones
+std.Unsafe	cabi	0	# safe slice C ABI forbids std.Unsafe
+std.Unsafe	core	0	# pure caps: [] core forbids std.Unsafe
+unsafe	cabi	0	# zero unsafe in Blood
+unsafe	core	0	# zero unsafe in Blood

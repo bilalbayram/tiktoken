@@ -1,0 +1,53 @@
+namespace tiktoken_cabi
+
+priv fn make_test_handle() -> u64 {
+    let vblob: Vec<u8> = []
+    let voffs: Vec<u32> = [0u32]
+    let vranks: Vec<u32> = []
+    for b in 0..256 {
+        vblob.push(b.to_u8())
+        voffs.push(vblob.len().to_u32())
+        vranks.push(b.to_u32())
+    }
+    let sblob: [u8] = "<|eot|>"
+    let soffs: [u32; 2] = [0u32, 7u32]
+    let sranks: [u32; 1] = [256u32]
+    let pat: [u8] = tiktoken_core.CL100K_PAT
+    let err: [u8; 128] = [0u8; 128]
+    impl_new(vblob.view_of(), voffs.view_of(), vranks.view_of(), sblob, soffs, sranks, pat, mut err)
+}
+
+test "cabi lifecycle, encode, spill drain, decode, and errors" {
+    assert impl_abi_version() == 1
+    let h = make_test_handle()
+    assert h != 0u64
+
+    let out: [u32; 64] = [0u32; 64]
+    let spill: u64 = 0
+    let err: [u8; 128] = [0u8; 128]
+    let n = impl_encode_ordinary(h, b"hello", mut out, mut spill, mut err)
+    assert n == 5 && spill == 0u64
+
+    // Force spill path with tiny output buffer.
+    let tiny: [u32; 2] = [0u32; 2]
+    let spill2: u64 = 0
+    let rc2 = impl_encode_ordinary(h, b"hello", mut tiny, mut spill2, mut err)
+    assert rc2 == -2 && spill2 != 0u64
+    assert impl_u32_buf_len(spill2) == 5
+    let drained: [u32; 5] = [0u32; 5]
+    assert impl_u32_buf_drain(spill2, mut drained) == 5
+
+    // Decode valid + invalid token.
+    let dec_out: [u8; 16] = [0u8; 16]
+    let dspill: u64 = 0
+    let bad: u32 = 0
+    let dn = impl_decode_bytes(h, drained, mut dec_out, mut dspill, mut bad)
+    assert dn == 5 && dec_out[0] == 'h' && dec_out[4] == 'o'
+
+    let bad_toks: [u32; 1] = [9999u32]
+    let drc = impl_decode_bytes(h, bad_toks, mut dec_out, mut dspill, mut bad)
+    assert drc == -3 && bad == 9999u32
+
+    assert impl_free(h) == 1
+    assert impl_free(h) == 0
+}

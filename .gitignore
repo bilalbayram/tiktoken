@@ -5,6 +5,8 @@ __pycache__/
 
 # C extensions
 *.so
+*.dylib
+*.a
 
 # Distribution / packaging
 .Python
@@ -36,8 +38,9 @@ MANIFEST
 .hypothesis
 htmlcov
 
+# Blood store & local cache
+.blood/
+
 # General
 .DS_Store
-
-Cargo.lock
-target/
+._*

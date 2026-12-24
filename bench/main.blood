@@ -1,0 +1,73 @@
+/// Standalone pure (`caps: []`) profiling workload for `blood profile`.
+/// Exercises CoreBPE construction (~32k synthetic tokens) + cl100k_base encode_ordinary + decode_bytes.
+namespace tiktoken_bench
+
+priv fn build_synthetic_bpe(n_extra: u64) -> tiktoken_core.CoreBPE fails { tiktoken_core.BuildError } {
+    let blob: Vec<u8> = Vec.with_capacity(n_extra * 6 + 256)
+    let offs: Vec<u32> = Vec.with_capacity(n_extra + 257)
+    let ranks: Vec<u32> = Vec.with_capacity(n_extra + 256)
+    offs.push(0u32)
+    for b in 0..256 {
+        blob.push(b.to_u8())
+        offs.push(blob.len().to_u32())
+        ranks.push(b.to_u32())
+    }
+    let words: [str; 8] = [" the", " quick", " brown", " fox", " jumps", " over", " lazy", " dog"]
+    for i in 0..8 {
+        let wb: [u8] = words[i]
+        for j in 0..wb.len() { blob.push(wb[j]) }
+        offs.push(blob.len().to_u32())
+        ranks.push((256 + i).to_u32())
+    }
+    let base_a: u64 = 'a'
+    let base_0: u64 = '0'
+    let k: u64 = 0
+    while k < n_extra {
+        blob.push((base_a + (k % 26)).to_u8())
+        blob.push((base_a + ((k / 26) % 26)).to_u8())
+        blob.push((base_a + ((k / 676) % 26)).to_u8())
+        blob.push((base_0 + ((k / 17576) % 10)).to_u8())
+        offs.push(blob.len().to_u32())
+        ranks.push((264 + k).to_u32())
+        k += 1
+    }
+    let sblob: [u8] = "<|endoftext|>"
+    let soffs: [u32; 2] = [0u32, 13u32]
+    let sranks: [u32; 1] = [100257u32]
+    tiktoken_core.core_bpe_new(
+        move blob,
+        offs.view_of(),
+        ranks.view_of(),
+        sblob,
+        soffs,
+        sranks,
+        tiktoken_core.CL100K_PAT,
+    )?
+}
+
+pub fn main() -> u8 {
+    let bpe = match try build_synthetic_bpe(40_000) {
+        .Ok(b) => move b,
+        .Err(_) => return 1,
+    }
+    let sample: [u8] = "The quick brown fox jumps over the lazy dog! It's 2026, benchmarking BPE tokenization 1234567890.\n"
+    let text: Vec<u8> = Vec.with_capacity(sample.len() * 4000)
+    for _ in 0..4000 {
+        for j in 0..sample.len() { text.push(sample[j]) }
+    }
+    let total: u64 = 0
+    for _ in 0..20 {
+        match try tiktoken_core.core_bpe_encode_ordinary(bpe, text.view_of()) {
+            .Ok(toks) => {
+                total += toks.len()
+                match try tiktoken_core.core_bpe_decode_bytes(bpe, toks.view_of()) {
+                    .Ok(dec) => total += dec.len(),
+                    .Err(_) => return 2,
+                }
+            }
+            .Err(_) => return 3,
+        }
+    }
+    let _ = std.u64.black_box(total)
+    0
+}

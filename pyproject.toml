@@ -1,7 +1,7 @@
 [project]
 name = "tiktoken"
 version = "0.14.0"
-description = "tiktoken is a fast BPE tokeniser for use with OpenAI's models"
+description = "tiktoken is a fast BPE tokeniser for use with OpenAI's models (Blood backend)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -16,24 +16,27 @@ repository = "https://github.com/openai/tiktoken"
 changelog = "https://github.com/openai/tiktoken/blob/main/CHANGELOG.md"
 
 [build-system]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
-requires = ["setuptools>=77.0", "wheel", "setuptools-rust>=1.5.2"]
 
 [tool.cibuildwheel]
 build-frontend = "build"
 build-verbosity = 1
 
-linux.before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
-linux.environment = { PATH = "$PATH:$HOME/.cargo/bin" }
-macos.before-all = "rustup target add aarch64-apple-darwin x86_64-apple-darwin"
-macos.environment = { MACOSX_DEPLOYMENT_TARGET = "10.12" }
+linux.before-all = "curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh && rm -f install.sh"
+linux.environment = { PATH = "$PATH:$HOME/.blood/bin", BLOOD_CPU = "generic" }
+macos.before-all = "curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh && rm -f install.sh"
+macos.environment = { PATH = "$PATH:$HOME/.blood/bin", MACOSX_DEPLOYMENT_TARGET = "15.0" }
 
 skip = [
   "*-manylinux_i686",
   "*-musllinux_i686",
   "*-win32",
+  "*-win_amd64",
+  "*-win_arm64",
+  "*-macosx_x86_64",
 ]
-macos.archs = ["x86_64", "arm64"]
+macos.archs = ["arm64"]
 
-before-test = "pip install pytest hypothesis"
+before-test = "pip install pytest hypothesis numpy"
 test-command = "pytest {project}/tests --import-mode=append"

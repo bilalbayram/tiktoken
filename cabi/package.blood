@@ -1,0 +1,9 @@
+Package {
+    name: "tiktoken_cabi"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "tiktoken_core" }
+    ]
+    ffi: Ffi { symbols: ["btik_*"] }
+}

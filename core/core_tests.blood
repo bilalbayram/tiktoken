@@ -1,0 +1,179 @@
+namespace tiktoken_core
+
+priv fn build_toy_vocab(extra: Vec<(Vec<u8>, u32)>) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
+    let blob: Vec<u8> = []
+    let offs: Vec<u32> = [0u32]
+    let ranks: Vec<u32> = []
+    for b in 0..256 {
+        blob.push(b.to_u8())
+        offs.push(blob.len().to_u32())
+        ranks.push(b.to_u32())
+    }
+    for i in 0..extra.len() {
+        let (bytes, r) = extra[i]
+        for j in 0..bytes.len() {
+            blob.push(bytes[j])
+        }
+        offs.push(blob.len().to_u32())
+        ranks.push(r)
+    }
+    (move blob, move offs, move ranks)
+}
+
+priv fn build_toy_bpe(pat: str, extra: Vec<(Vec<u8>, u32)>, specials: Vec<(str, u32)>) -> CoreBPE fails { BuildError } {
+    let (vblob, voffs, vranks) = build_toy_vocab(extra)
+    let sblob: Vec<u8> = []
+    let soffs: Vec<u32> = [0u32]
+    let sranks: Vec<u32> = []
+    for i in 0..specials.len() {
+        let (s, r) = specials[i]
+        let sb: [u8] = s
+        for j in 0..sb.len() {
+            sblob.push(sb[j])
+        }
+        soffs.push(sblob.len().to_u32())
+        sranks.push(r)
+    }
+    core_bpe_new(
+        move vblob,
+        voffs.view_of(),
+        vranks.view_of(),
+        sblob.view_of(),
+        soffs.view_of(),
+        sranks.view_of(),
+        pat,
+    )?
+}
+
+test "bpe small merge matches upstream" {
+    let extra: Vec<(Vec<u8>, u32)> = [
+        (std.bytes.of_str("ab"), 256u32),
+        (std.bytes.of_str("cd"), 257u32),
+        (std.bytes.of_str("abcd"), 258u32),
+    ]
+    let bpe = build_toy_bpe(R50K_PAT, extra, [])?
+    let t1 = core_bpe_encode_single_piece(bpe, b"abcd")?
+    assert t1.len() == 1 && t1[0] == 258u32
+    let t2 = core_bpe_encode_single_piece(bpe, b"abab")?
+    assert t2.len() == 2 && t2[0] == 256u32 && t2[1] == 256u32
+}
+
+test "bpe large merge (>= 100 bytes) matches small merge invariants" {
+    let extra: Vec<(Vec<u8>, u32)> = [
+        (std.bytes.of_str("aa"), 256u32),
+        (std.bytes.of_str("aaaa"), 257u32),
+        (std.bytes.of_str("aaaaaaaa"), 258u32),
+    ]
+    let bpe = build_toy_bpe(CL100K_PAT, extra, [])?
+    let piece: Vec<u8> = []
+    for _ in 0..250 { piece.push('a') }
+    let toks = core_bpe_encode_single_piece(bpe, piece.view_of())?
+    let decoded = core_bpe_decode_bytes(bpe, toks.view_of())?
+    assert bytes_eq(decoded.view_of(), piece.view_of())
+    assert toks.len() == 32
+}
+
+test "canonical scanners and custom pcre compile cleanly" {
+    let b1 = build_toy_bpe(R50K_PAT, [], [])?
+    let b2 = build_toy_bpe(CL100K_PAT, [], [])?
+    let b3 = build_toy_bpe(O200K_PAT, [], [])?
+    let b4 = build_toy_bpe(r"(?<=a)b|.", [], [])?
+    let s: [u8] = "hello world 're 123\n  \n"
+    assert bytes_eq(core_bpe_decode_bytes(b1, core_bpe_encode_ordinary(b1, s)?.view_of())?.view_of(), s)
+    assert bytes_eq(core_bpe_decode_bytes(b2, core_bpe_encode_ordinary(b2, s)?.view_of())?.view_of(), s)
+    assert bytes_eq(core_bpe_decode_bytes(b3, core_bpe_encode_ordinary(b3, s)?.view_of())?.view_of(), s)
+    assert bytes_eq(core_bpe_decode_bytes(b4, core_bpe_encode_ordinary(b4, b"abac")?.view_of())?.view_of(), b"abac")
+}
+
+test "special tokens single teddy aho and prefix overlap" {
+    let specials: Vec<(str, u32)> = [
+        ("<|a|>", 300u32),
+        ("<|a|>b", 301u32),
+        ("<|end|>", 302u32),
+    ]
+    let bpe = build_toy_bpe(CL100K_PAT, [], specials)?
+    let a_blob: [u8] = "<|a|>b"
+    let a_offs: [u32; 2] = [0u32, 6u32]
+    let (mask, any) = core_bpe_build_allowed_mask(bpe, a_blob, a_offs)
+    assert any
+    let (toks, _) = core_bpe_encode_with_mask(bpe, b"x<|a|>by", mask.view_of(), any)?
+    assert toks.len() == 3 && toks[0] == 'x' && toks[1] == 301u32 && toks[2] == 'y'
+}
+
+test "invalid pattern and duplicate rank fail cleanly" {
+    let bad_pat = try build_toy_bpe("[unclosed", [], [])
+    assert bad_pat.is_err()
+
+    let extra: Vec<(Vec<u8>, u32)> = [(std.bytes.of_str("xy"), 42u32)]
+    let dup = try build_toy_bpe(R50K_PAT, extra, [])
+    assert dup.is_err()
+}
+
+test "utf8 valid_up_to handles valid, truncated, overlong, and surrogates" {
+    assert utf8_valid_up_to(b"hello") == 5
+    assert utf8_valid_up_to(b"\x80") == 0
+    assert utf8_valid_up_to(b"a\xC0\xAF") == 1
+    assert utf8_valid_up_to(b"a\xED\xA0\x80") == 1
+    assert utf8_valid_up_to(b" \xEC\x8B\xA4\xED") == 4
+    let (cp, len) = decode_last_utf8(b"abc ")
+    assert len == 1 && cp is .Some(c) && is_unicode_whitespace(c)
+}
+
+test "fuzz bpe and utf8 encode_bytes roundtrip" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let extra: Vec<(Vec<u8>, u32)> = [
+        (std.bytes.of_str("  "), 256u32),
+        (std.bytes.of_str("ab"), 257u32),
+        (std.bytes.of_str("abc"), 258u32),
+        (std.bytes.of_str("\n "), 259u32),
+        (std.bytes.of_str("00"), 260u32),
+        (std.bytes.of_str("0000"), 261u32),
+    ]
+    let bpe = build_toy_bpe(CL100K_PAT, extra, [("<|eot|>", 300u32)])?
+    let n = random.pick(220)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        raw.push(random.pick(256).to_u8())
+    }
+    let toks = core_bpe_encode_bytes(bpe, raw.view_of())?
+    let dec = core_bpe_decode_bytes(bpe, toks.view_of())?
+    assert bytes_eq(dec.view_of(), raw.view_of())
+}
+
+test "fuzz o200k pretokenizer and bpe roundtrip on utf8" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let extra: Vec<(Vec<u8>, u32)> = [
+        (std.bytes.of_str("th"), 256u32),
+        (std.bytes.of_str("the"), 257u32),
+        (std.bytes.of_str(" the"), 258u32),
+        (std.bytes.of_str("\r\n"), 259u32),
+    ]
+    let bpe = build_toy_bpe(O200K_PAT, extra, [])?
+    let n = random.pick(180)
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    let alphabet: [u8; 24] = [
+        'a', 'b', 't', 'h', 'e', 'A', 'Z', '0', '9', ' ', '\n', '\r', '\t',
+        '\'', 's', 'r', '/', '!', '?', '.', 'x', 'y', '-', '_',
+    ]
+    for _ in 0..n {
+        let idx = random.pick(24)
+        buf.push(alphabet[idx])
+    }
+    let toks = core_bpe_encode_ordinary(bpe, buf.view_of())?
+    let dec = core_bpe_decode_bytes(bpe, toks.view_of())?
+    assert bytes_eq(dec.view_of(), buf.view_of())
+
+    let empty_mask: [bool; 0] = []
+    let ur = core_bpe_encode_with_unstable(bpe, buf.view_of(), empty_mask, false)?
+    let stable_bytes = core_bpe_decode_bytes(bpe, ur.tokens.view_of())?
+    assert bytes_starts_with(buf.view_of(), stable_bytes.view_of())
+}
+
+test "fuzz decoder rejects unknown ranks without trapping" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bpe = build_toy_bpe(R50K_PAT, [], [])?
+    let bad_tok = (256 + random.pick(100_000)).to_u32()
+    let toks: [u32; 2] = [65u32, bad_tok]
+    let res = try core_bpe_decode_bytes(bpe, toks)
+    assert res.is_err()
+}

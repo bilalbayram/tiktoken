@@ -1,0 +1,480 @@
+/// Flat byte-slab open-addressed vocabulary table for zero-allocation slice lookup,
+/// O(1) dense decoding, and binary-searchable lexicographical token order.
+namespace tiktoken_core
+
+pub const NO_RANK: u32 = std.u32.MAX
+
+/// Error returned when constructing `CoreBPE` from malformed vocab or regex data.
+pub struct BuildError {
+    pub message: str
+}
+
+/// Fast non-cryptographic hash over a byte slice (FxHash-style with wrapping arithmetic).
+@overflow(wrap)
+pub fn hash_bytes(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let h: u64 = 0x517cc1b727220a95u64
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w: u64 = bytes[i].to_u64()
+            | (bytes[i + 1].to_u64() << 8)
+            | (bytes[i + 2].to_u64() << 16)
+            | (bytes[i + 3].to_u64() << 24)
+            | (bytes[i + 4].to_u64() << 32)
+            | (bytes[i + 5].to_u64() << 40)
+            | (bytes[i + 6].to_u64() << 48)
+            | (bytes[i + 7].to_u64() << 56)
+        h = (h.rotate_left(5u64) ^ w) * 0x517cc1b727220a95u64
+        i += 8
+    }
+    if i + 4 <= n {
+        let w: u64 = bytes[i].to_u64()
+            | (bytes[i + 1].to_u64() << 8)
+            | (bytes[i + 2].to_u64() << 16)
+            | (bytes[i + 3].to_u64() << 24)
+        h = (h.rotate_left(5u64) ^ w) * 0x517cc1b727220a95u64
+        i += 4
+    }
+    while i < n {
+        h = (h.rotate_left(5u64) ^ bytes[i].to_u64()) * 0x517cc1b727220a95u64
+        i += 1
+    }
+    h ^= h >> 33
+    h *= 0xff51afd7ed558ccdu64
+    h ^= h >> 33
+    h
+}
+
+/// Exact byte-slice equality.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Lexicographical comparison over byte slices.
+pub fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+/// Returns true iff `hay` starts with `prefix`.
+pub fn bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    let m = prefix.len()
+    if hay.len() < m { return false }
+    let i: u64 = 0
+    while i < m {
+        if hay[i] != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let p: u64 = 16
+    while p < n {
+        p <<= 1
+    }
+    p
+}
+
+/// Contiguous byte-slab BPE vocabulary.
+///
+/// Stores all token bytes in one flat buffer (`blob`), avoiding per-token heap allocations.
+/// Lookups take borrowed `[u8]` slices directly with zero allocation.
+pub struct Vocab {
+    priv blob: Vec<u8>
+    priv tok_off: Vec<u32>
+    priv tok_len: Vec<u32>
+    priv tok_rank: Vec<u32>
+    priv single_byte_rank: [u32; 256]
+    priv mask: u64
+    priv slots: Vec<u32>
+    priv slot_hash: Vec<u32>
+    priv dense_dec: Vec<u32>
+    priv sparse_dec: Map<u32, u32>
+    priv sorted_idx: Vec<u32>
+}
+
+priv const DENSE_DECODE_LIMIT: u64 = 2_000_000
+
+/// Builds a `Vocab` from flat packed parallel arrays:
+/// - `blob`: concatenated token bytes
+/// - `offsets`: length `n + 1`, entry `i` is `blob[offsets[i]..offsets[i + 1]]`
+/// - `ranks`: length `n`, rank for entry `i`
+pub fn vocab_build_flat(
+    move blob: Vec<u8>,
+    offsets: [u32],
+    ranks: [u32],
+) -> Vocab fails { BuildError } {
+    let n = ranks.len()
+    if offsets.len() != n + 1 {
+        fail BuildError { message: "Vocab offsets length mismatch" }
+    }
+    if n > 0 && offsets[n].to_u64() > blob.len() {
+        fail BuildError { message: "Vocab offset past end of blob" }
+    }
+
+    let tok_off: Vec<u32> = Vec.with_capacity(n)
+    let tok_len: Vec<u32> = Vec.with_capacity(n)
+    let tok_rank: Vec<u32> = Vec.with_capacity(n)
+    let single_byte_rank: [u32; 256] = [NO_RANK; 256]
+
+    let max_rank: u64 = 0
+    for i in 0..n {
+        let s = offsets[i]
+        let e = offsets[i + 1]
+        if e < s {
+            fail BuildError { message: "Vocab offsets not monotonic" }
+        }
+        let l = e - s
+        let r = ranks[i]
+        if r == NO_RANK {
+            fail BuildError { message: "Token rank u32::MAX is reserved" }
+        }
+        tok_off.push(s)
+        tok_len.push(l)
+        tok_rank.push(r)
+        if r.to_u64() > max_rank {
+            max_rank = r.to_u64()
+        }
+    }
+
+    // Open-addressed hash table at <= 50% load factor.
+    let cap = next_pow2(n * 2 + 16)
+    let mask = cap - 1
+    let slots: Vec<u32> = Vec.with_capacity(cap)
+    let slot_hash: Vec<u32> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(0u32)
+        slot_hash.push(0u32)
+    }
+
+    let use_dense = n > 0 && max_rank < DENSE_DECODE_LIMIT
+    let dense_dec: Vec<u32> = if use_dense { Vec.with_capacity(max_rank + 1) } else { [] }
+    if use_dense {
+        for _ in 0..(max_rank + 1) {
+            dense_dec.push(0u32)
+        }
+    }
+    let sparse_dec: Map<u32, u32> = Map.new()
+
+    let blob_view: [u8] = blob.view_of()
+    let unique_keys: u64 = 0
+    for i in 0..n {
+        let s = tok_off[i].to_u64()
+        let l = tok_len[i].to_u64()
+        let key: [u8] = blob_view[s..(s + l)]
+        let r = tok_rank[i]
+
+        if l == 1 {
+            single_byte_rank[key[0].to_u64()] = r
+        }
+
+        let h = hash_bytes(key)
+        let h32 = (h >> 32).to_u32()
+        let p = h & mask
+        loop {
+            let entry = slots[p]
+            if entry == 0u32 {
+                slots[p] = (i + 1).to_u32()
+                slot_hash[p] = h32
+                unique_keys += 1
+                break
+            }
+            let existing = (entry - 1).to_u64()
+            if slot_hash[p] == h32 && tok_len[existing].to_u64() == l {
+                let es = tok_off[existing].to_u64()
+                if bytes_eq(blob_view[es..(es + l)], key) {
+                    // Duplicate key: overwrite rank (matching Python dict semantics).
+                    tok_rank[existing] = r
+                    break
+                }
+            }
+            p = (p + 1) & mask
+        }
+
+        if use_dense {
+            let ru = r.to_u64()
+            if dense_dec[ru] != 0u32 {
+                fail BuildError {
+                    message: "Encoder and decoder must be of equal length. Duplicate token index ${r}.",
+                }
+            }
+            dense_dec[ru] = (i + 1).to_u32()
+        } else {
+            if sparse_dec.contains(r) {
+                fail BuildError {
+                    message: "Encoder and decoder must be of equal length. Duplicate token index ${r}.",
+                }
+            }
+            sparse_dec.insert(r, (i + 1).to_u32())
+        }
+    }
+
+    if unique_keys != n {
+        fail BuildError {
+            message: "Duplicate token byte sequences in encoder.",
+        }
+    }
+
+    // Build lexicographically sorted token index array via 256-bucket first-byte radix
+    // partition + per-bucket sort (cuts comparisons & keeps buckets cache-resident).
+    let counts: [u32; 257] = [0u32; 257]
+    for i in 0..n {
+        let b: u64 = if tok_len[i] == 0u32 { 0 } else { blob_view[tok_off[i].to_u64()].to_u64() + 1 }
+        counts[b] += 1u32
+    }
+    let starts: [u32; 258] = [0u32; 258]
+    let acc: u32 = 0
+    for b in 0..257 {
+        starts[b] = acc
+        acc += counts[b]
+    }
+    starts[257] = acc
+
+    let cursors: [u32; 257] = [0u32; 257]
+    for b in 0..257 { cursors[b] = starts[b] }
+    let sorted_idx: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { sorted_idx.push(0u32) }
+    for i in 0..n {
+        let b: u64 = if tok_len[i] == 0u32 { 0 } else { blob_view[tok_off[i].to_u64()].to_u64() + 1 }
+        let dst = cursors[b].to_u64()
+        sorted_idx[dst] = i.to_u32()
+        cursors[b] += 1u32
+    }
+
+    let off_view: [u32] = tok_off.view_of()
+    let len_view: [u32] = tok_len.view_of()
+    for b in 1..257 {
+        let lo = starts[b].to_u64()
+        let hi = starts[b + 1].to_u64()
+        if hi - lo > 1 {
+            let bucket = sorted_idx.slice_mut(lo, hi)
+            bucket.sort_by { a, c =>
+                let sa = off_view[a.to_u64()].to_u64() + 1
+                let la = len_view[a.to_u64()].to_u64() - 1
+                let sc = off_view[c.to_u64()].to_u64() + 1
+                let lc = len_view[c.to_u64()].to_u64() - 1
+                bytes_cmp(blob_view[sa..(sa + la)], blob_view[sc..(sc + lc)])
+            }
+        }
+    }
+
+    Vocab {
+        blob: move blob,
+        tok_off: move tok_off,
+        tok_len: move tok_len,
+        tok_rank: move tok_rank,
+        single_byte_rank,
+        mask,
+        slots: move slots,
+        slot_hash: move slot_hash,
+        dense_dec: move dense_dec,
+        sparse_dec: move sparse_dec,
+        sorted_idx: move sorted_idx,
+    }
+}
+
+/// Looks up `piece` in `vocab`, returning `NO_RANK` if absent.
+/// Fast path: 1-byte pieces hit a direct 256-entry table with zero hashing.
+pub fn vocab_get(v: Vocab, piece: [u8]) -> u32 {
+    let l = piece.len()
+    if l == 1 {
+        return v.single_byte_rank[piece[0].to_u64()]
+    }
+    let h = hash_bytes(piece)
+    let h32 = (h >> 32).to_u32()
+    let mask = v.mask
+    let slots = v.slots.view_of()
+    let hashes = v.slot_hash.view_of()
+    let blob = v.blob.view_of()
+    let offs = v.tok_off.view_of()
+    let lens = v.tok_len.view_of()
+    let p = h & mask
+    loop {
+        let entry = slots[p]
+        if entry == 0u32 {
+            return NO_RANK
+        }
+        if hashes[p] == h32 {
+            let idx = (entry - 1).to_u64()
+            if lens[idx].to_u64() == l {
+                let s = offs[idx].to_u64()
+                if bytes_eq(blob[s..(s + l)], piece) {
+                    return v.tok_rank[idx]
+                }
+            }
+        }
+        p = (p + 1) & mask
+    }
+}
+
+/// Decodes a mergeable token rank to its borrowed byte slice, or `.None` if not in `vocab`.
+pub fn vocab_decode(v: Vocab, rank: u32) -> Option<[u8]> from { v } {
+    let ru = rank.to_u64()
+    let entry: u32 = if !v.dense_dec.is_empty() {
+        if ru < v.dense_dec.len() { v.dense_dec[ru] } else { 0u32 }
+    } else {
+        v.sparse_dec.lookup(rank) ?? 0u32
+    }
+    if entry == 0u32 {
+        return .None
+    }
+    let idx = (entry - 1).to_u64()
+    let s = v.tok_off[idx].to_u64()
+    let l = v.tok_len[idx].to_u64()
+    .Some(v.blob.view_of()[s..(s + l)])
+}
+
+/// Number of mergeable tokens in `vocab`.
+pub fn vocab_len(v: Vocab) -> u64 { v.tok_rank.len() }
+
+/// Returns the `pos`-th lexicographically sorted token's bytes.
+pub fn vocab_sorted_bytes(v: Vocab, pos: u64) -> [u8] from { v } {
+    let idx = v.sorted_idx[pos].to_u64()
+    let s = v.tok_off[idx].to_u64()
+    let l = v.tok_len[idx].to_u64()
+    v.blob.view_of()[s..(s + l)]
+}
+
+/// Returns the `pos`-th lexicographically sorted token's rank.
+pub fn vocab_sorted_rank(v: Vocab, pos: u64) -> u32 {
+    let idx = v.sorted_idx[pos].to_u64()
+    v.tok_rank[idx]
+}
+
+/// Binary search partition point in `sorted_idx`: smallest `pos` such that
+/// `vocab_sorted_bytes(v, pos) >= target`.
+pub fn vocab_partition_point(v: Vocab, target: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = v.sorted_idx.len()
+    let blob = v.blob.view_of()
+    let offs = v.tok_off.view_of()
+    let lens = v.tok_len.view_of()
+    let sidx = v.sorted_idx.view_of()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let idx = sidx[mid].to_u64()
+        let s = offs[idx].to_u64()
+        let l = lens[idx].to_u64()
+        if bytes_cmp(blob[s..(s + l)], target) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Flat special-token vocabulary with exact lookup, O(1) decode, and overlap flag.
+pub struct SpecialVocab {
+    priv tokens: Vec<str>
+    priv ranks: Vec<u32>
+    priv by_str: Map<str, u32>
+    priv by_rank: Map<u32, u32>
+    priv finder: SpecialFinder
+    priv has_prefix_overlap: bool
+}
+
+/// Builds `SpecialVocab` from flat packed UTF-8 slices and ranks.
+pub fn special_vocab_build_flat(
+    blob: [u8],
+    offsets: [u32],
+    ranks: [u32],
+) -> SpecialVocab fails { BuildError } {
+    let n = ranks.len()
+    if offsets.len() != n + 1 {
+        fail BuildError { message: "Special vocab offsets length mismatch" }
+    }
+    let tokens: Vec<str> = Vec.with_capacity(n)
+    let out_ranks: Vec<u32> = Vec.with_capacity(n)
+    let by_str: Map<str, u32> = Map.new()
+    let by_rank: Map<u32, u32> = Map.new()
+
+    for i in 0..n {
+        let s = offsets[i].to_u64()
+        let e = offsets[i + 1].to_u64()
+        if e < s || e > blob.len() {
+            fail BuildError { message: "Special vocab offset out of range" }
+        }
+        let tok_str = try { std.text.from_utf8_slice(blob[s..e])? } catch {
+            std.Malformed { .. } => fail BuildError { message: "Special token is not valid UTF-8" },
+        }
+        let r = ranks[i]
+        by_str.insert(tok_str.clone(), i.to_u32())
+        by_rank.insert(r, i.to_u32())
+        tokens.push(move tok_str)
+        out_ranks.push(r)
+    }
+
+    // Detect if any special token is a prefix of another (rare; false for all OpenAI encodings).
+    let sorted: Vec<str> = []
+    for i in 0..n {
+        sorted.push(tokens[i].clone())
+    }
+    sorted.sort()
+    let has_prefix_overlap = for i in 1..sorted.len() {
+        if sorted[i].starts_with(sorted[i - 1]) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let finder = special_finder_build(tokens)
+    SpecialVocab {
+        tokens: move tokens,
+        ranks: move out_ranks,
+        by_str: move by_str,
+        by_rank: move by_rank,
+        finder: move finder,
+        has_prefix_overlap,
+    }
+}
+
+pub fn special_vocab_len(sv: SpecialVocab) -> u64 { sv.tokens.len() }
+
+pub fn special_vocab_finder(sv: SpecialVocab) -> view SpecialFinder from { sv } { sv.finder }
+
+pub fn special_vocab_has_overlap(sv: SpecialVocab) -> bool { sv.has_prefix_overlap }
+
+pub fn special_vocab_id_of_str(sv: SpecialVocab, s: str) -> Option<u32> {
+    sv.by_str.lookup(s)
+}
+
+pub fn special_vocab_rank_of_id(sv: SpecialVocab, id: u32) -> u32 {
+    sv.ranks[id.to_u64()]
+}
+
+pub fn special_vocab_token_of_id(sv: SpecialVocab, id: u32) -> view str from { sv } {
+    sv.tokens[id.to_u64()]
+}
+
+pub fn special_vocab_encode_bytes(sv: SpecialVocab, piece: [u8]) -> Option<u32> {
+    let .Ok(s) = try std.text.from_utf8_slice(piece) else { return .None }
+    match sv.by_str.lookup(s) {
+        .Some(id) => .Some(sv.ranks[id.to_u64()]),
+        .None => .None,
+    }
+}
+
+pub fn special_vocab_decode(sv: SpecialVocab, rank: u32) -> Option<[u8]> from { sv } {
+    match sv.by_rank.lookup(rank) {
+        .Some(id) => .Some(sv.tokens[id.to_u64()]),
+        .None => .None,
+    }
+}

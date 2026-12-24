@@ -1,0 +1,150 @@
+/// Zero-unsafe C11 `@export("btik_*")` entry points delegating to `bridge.blood`.
+namespace tiktoken_cabi
+
+@export("btik_abi_version")
+pub fn abi_version() -> u32 { impl_abi_version() }
+
+@export("btik_new")
+pub fn btik_new(
+    vocab_blob: [u8],
+    vocab_offsets: [u32],
+    vocab_ranks: [u32],
+    special_blob: [u8],
+    special_offsets: [u32],
+    special_ranks: [u32],
+    pattern: [u8],
+    mut err_out: [u8],
+) -> u64 {
+    impl_new(
+        vocab_blob, vocab_offsets, vocab_ranks,
+        special_blob, special_offsets, special_ranks,
+        pattern, mut err_out,
+    )
+}
+
+@export("btik_free")
+pub fn btik_free(handle: u64) -> i32 { impl_free(handle) }
+
+@export("btik_u32_buf_len")
+pub fn btik_u32_buf_len(buf_handle: u64) -> u64 { impl_u32_buf_len(buf_handle) }
+
+@export("btik_u32_buf_drain")
+pub fn btik_u32_buf_drain(buf_handle: u64, mut out: [u32]) -> i64 {
+    impl_u32_buf_drain(buf_handle, mut out)
+}
+
+@export("btik_u32_buf_free")
+pub fn btik_u32_buf_free(buf_handle: u64) -> i32 { impl_u32_buf_free(buf_handle) }
+
+@export("btik_u8_buf_len")
+pub fn btik_u8_buf_len(buf_handle: u64) -> u64 { impl_u8_buf_len(buf_handle) }
+
+@export("btik_u8_buf_drain")
+pub fn btik_u8_buf_drain(buf_handle: u64, mut out: [u8]) -> i64 {
+    impl_u8_buf_drain(buf_handle, mut out)
+}
+
+@export("btik_u8_buf_free")
+pub fn btik_u8_buf_free(buf_handle: u64) -> i32 { impl_u8_buf_free(buf_handle) }
+
+@export("btik_encode_ordinary")
+pub fn btik_encode_ordinary(
+    handle: u64,
+    text: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    impl_encode_ordinary(handle, text, mut out, mut spill_handle, mut err_out)
+}
+
+@export("btik_encode")
+pub fn btik_encode(
+    handle: u64,
+    text: [u8],
+    allowed_blob: [u8],
+    allowed_offsets: [u32],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    impl_encode(handle, text, allowed_blob, allowed_offsets, mut out, mut spill_handle, mut err_out)
+}
+
+@export("btik_encode_bytes")
+pub fn btik_encode_bytes(
+    handle: u64,
+    bytes: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    impl_encode_bytes(handle, bytes, mut out, mut spill_handle, mut err_out)
+}
+
+@export("btik_encode_single_piece")
+pub fn btik_encode_single_piece(
+    handle: u64,
+    piece: [u8],
+    mut out: [u32],
+    mut spill_handle: u64,
+    mut err_out: [u8],
+) -> i64 {
+    impl_encode_single_piece(handle, piece, mut out, mut spill_handle, mut err_out)
+}
+
+@export("btik_encode_single_token")
+pub fn btik_encode_single_token(
+    handle: u64,
+    piece: [u8],
+    mut out_rank: u32,
+) -> i32 {
+    impl_encode_single_token(handle, piece, mut out_rank)
+}
+
+@export("btik_encode_with_unstable")
+pub fn btik_encode_with_unstable(
+    handle: u64,
+    text: [u8],
+    allowed_blob: [u8],
+    allowed_offsets: [u32],
+    mut tokens_buf: u64,
+    mut comp_flat_buf: u64,
+    mut comp_off_buf: u64,
+    mut err_out: [u8],
+) -> i32 {
+    impl_encode_with_unstable(
+        handle, text, allowed_blob, allowed_offsets,
+        mut tokens_buf, mut comp_flat_buf, mut comp_off_buf, mut err_out,
+    )
+}
+
+@export("btik_decode_bytes")
+pub fn btik_decode_bytes(
+    handle: u64,
+    tokens: [u32],
+    mut out: [u8],
+    mut spill_handle: u64,
+    mut bad_token: u32,
+) -> i64 {
+    impl_decode_bytes(handle, tokens, mut out, mut spill_handle, mut bad_token)
+}
+
+@export("btik_decode_single")
+pub fn btik_decode_single(
+    handle: u64,
+    token: u32,
+    mut out: [u8],
+    mut spill_handle: u64,
+) -> i64 {
+    impl_decode_single(handle, token, mut out, mut spill_handle)
+}
+
+@export("btik_token_byte_values")
+pub fn btik_token_byte_values(
+    handle: u64,
+    mut blob_buf: u64,
+    mut off_buf: u64,
+) -> i32 {
+    impl_token_byte_values(handle, mut blob_buf, mut off_buf)
+}

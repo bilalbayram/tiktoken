@@ -1,0 +1,4 @@
+# path<TAB>max_bytes (LC_ALL=C sorted; never raise cap to pass checks)
+AGENTS.md	8192
+PAIN.md	8192
+README.md	8192

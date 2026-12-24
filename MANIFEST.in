@@ -1,8 +1,11 @@
 include *.svg
 include *.toml
 include *.md
-include Makefile
+include workspace.blood
+include package.lock
 global-include py.typed
+recursive-include core *.blood
+recursive-include cabi *.blood
+recursive-include c_ext *.c
 recursive-include scripts *.py
 recursive-include tests *.py
-recursive-include src *.rs

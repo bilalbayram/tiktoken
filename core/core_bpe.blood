@@ -1,0 +1,484 @@
+/// CoreBPE: pure, immutable, thread-safe BPE tokenizer with zero unsafe and zero ambient I/O.
+namespace tiktoken_core
+
+/// Error returned when decoding an unknown token rank.
+@derive(Copy)
+pub struct DecodeKeyError {
+    pub token: u32
+}
+
+/// Immutable BPE encoder/decoder. Safe to share across threads with zero locking.
+pub struct CoreBPE {
+    priv vocab: Vocab
+    priv special: SpecialVocab
+    priv pre: PreTokenizer
+}
+
+/// Constructs a `CoreBPE` from flat packed mergeable vocab, flat packed special vocab,
+/// and a regex pattern string.
+pub fn core_bpe_new(
+    move vocab_blob: Vec<u8>,
+    vocab_offsets: [u32],
+    vocab_ranks: [u32],
+    special_blob: [u8],
+    special_offsets: [u32],
+    special_ranks: [u32],
+    pattern: str,
+) -> CoreBPE fails { BuildError } {
+    let pre = try { pre_tokenizer_compile(pattern)? } catch {
+        PatternError { message } => fail BuildError { message },
+    }
+    let vocab = vocab_build_flat(move vocab_blob, vocab_offsets, vocab_ranks)?
+    let special = special_vocab_build_flat(special_blob, special_offsets, special_ranks)?
+    CoreBPE {
+        vocab: move vocab,
+        special: move special,
+        pre: move pre,
+    }
+}
+
+/// Decodes a sequence of token ranks into raw bytes (not guaranteed valid UTF-8).
+pub fn core_bpe_decode_bytes(bpe: CoreBPE, tokens: [u32]) -> Vec<u8> fails { DecodeKeyError } {
+    let out: Vec<u8> = Vec.with_capacity(tokens.len() * 4)
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        match vocab_decode(bpe.vocab, tok) {
+            .Some(bytes) => {
+                for j in 0..bytes.len() { out.push(bytes[j]) }
+            }
+            .None => match special_vocab_decode(bpe.special, tok) {
+                .Some(bytes) => {
+                    for j in 0..bytes.len() { out.push(bytes[j]) }
+                }
+                .None => fail DecodeKeyError { token: tok },
+            },
+        }
+    }
+    out
+}
+
+/// Decodes directly into caller-owned `out` with zero intermediate heap allocation.
+/// Returns `Some(written)` if all bytes fit in `out`, or `None` if `out` was too small.
+pub fn core_bpe_decode_into_slice(
+    bpe: CoreBPE,
+    tokens: [u32],
+    mut out: [u8],
+) -> Option<u64> fails { DecodeKeyError } {
+    let cap = out.len()
+    let pos: u64 = 0
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        let bytes = match vocab_decode(bpe.vocab, tok) {
+            .Some(b) => b,
+            .None => match special_vocab_decode(bpe.special, tok) {
+                .Some(b) => b,
+                .None => fail DecodeKeyError { token: tok },
+            },
+        }
+        let n = bytes.len()
+        if pos + n > cap {
+            return .None
+        }
+        for j in 0..n {
+            out[pos + j] = bytes[j]
+        }
+        pos += n
+    }
+    .Some(pos)
+}
+
+/// Decodes a single token rank (ordinary or special) into its byte slice.
+pub fn core_bpe_decode_single(bpe: CoreBPE, token: u32) -> Option<[u8]> from { bpe } {
+    if vocab_decode(bpe.vocab, token) is .Some(b) {
+        return .Some(b)
+    }
+    special_vocab_decode(bpe.special, token)
+}
+
+/// Encodes a single token's exact byte sequence (ordinary or special) to its rank.
+pub fn core_bpe_encode_single_token(bpe: CoreBPE, piece: [u8]) -> Option<u32> {
+    let r = vocab_get(bpe.vocab, piece)
+    if r != NO_RANK { return .Some(r) }
+    special_vocab_encode_bytes(bpe.special, piece)
+}
+
+/// Encodes a single byte piece without regex splitting (ignores special tokens).
+pub fn core_bpe_encode_single_piece(bpe: CoreBPE, piece: [u8]) -> Vec<u32> fails { EncodeError } {
+    let r = vocab_get(bpe.vocab, piece)
+    if r != NO_RANK {
+        let out: Vec<u32> = Vec.with_capacity(1)
+        out.push(r)
+        return out
+    }
+    byte_pair_encode(bpe.vocab, piece)?
+}
+
+/// Encodes valid UTF-8 `text` bytes into token ranks, ignoring special tokens.
+pub fn core_bpe_encode_ordinary(bpe: CoreBPE, text: [u8]) -> Vec<u32> fails { EncodeError } {
+    let out: Vec<u32> = Vec.with_capacity(text.len() / 2 + 16)
+    let _ = encode_ordinary_span_into(bpe, text, 0, text.len(), mut out)?
+    out
+}
+
+/// Encodes `text[from..to]` into `out`, returning the token count of the last piece.
+priv fn encode_ordinary_span_into(
+    bpe: CoreBPE,
+    text: [u8],
+    from: u64,
+    to: u64,
+    mut out: Vec<u32>,
+) -> u64 fails { EncodeError } {
+    let last_piece_len: u64 = 0
+    try {
+        pre_tokenizer_for_each(bpe.pre, text, from, to) { ps, pe =>
+            let piece: [u8] = text[ps..pe]
+            let direct = vocab_get(bpe.vocab, piece)
+            if direct != NO_RANK {
+                out.push(direct)
+                last_piece_len = 1
+            } else {
+                let before = out.len()
+                byte_pair_encode_into(bpe.vocab, piece, mut out)?
+                last_piece_len = out.len() - before
+            }
+        }?
+    } catch {
+        PatternError { message } => fail EncodeError { message },
+        EncodeError { message } => fail EncodeError { message },
+    }
+    last_piece_len
+}
+
+/// Resolves a list of allowed special token strings into a boolean mask indexed by special id,
+/// returning `(mask, any_allowed)`.
+pub fn core_bpe_build_allowed_mask(bpe: CoreBPE, allowed_blob: [u8], allowed_offsets: [u32]) -> (Vec<bool>, bool) {
+    let n_special = special_vocab_len(bpe.special)
+    let mask: Vec<bool> = Vec.with_capacity(n_special)
+    for _ in 0..n_special {
+        mask.push(false)
+    }
+    if n_special == 0 || allowed_offsets.len() <= 1 {
+        return (move mask, false)
+    }
+    let any = false
+    let n_allowed = allowed_offsets.len() - 1
+    for i in 0..n_allowed {
+        let s = allowed_offsets[i].to_u64()
+        let e = allowed_offsets[i + 1].to_u64()
+        if e >= s && e <= allowed_blob.len() {
+            if (try std.text.from_utf8_slice(allowed_blob[s..e])).ok() is .Some(tok) {
+                if special_vocab_id_of_str(bpe.special, tok) is .Some(id) {
+                    mask[id.to_u64()] = true
+                    any = true
+                }
+            }
+        }
+    }
+    (move mask, any)
+}
+
+/// Finds the next allowed special token starting at or after `start` in `text`.
+/// Returns `Some((lo, hi, rank))`.
+priv fn find_next_allowed_special(
+    bpe: CoreBPE,
+    text: [u8],
+    start: u64,
+    allowed_mask: [bool],
+) -> Option<(u64, u64, u32)> {
+    let finder = special_vocab_finder(bpe.special)
+    let has_overlap = special_vocab_has_overlap(bpe.special)
+    let start_find = start
+    let n = text.len()
+    while start_find < n {
+        let .Some((lo, hi)) = special_finder_find_at(finder, text, start_find) else {
+            return .None
+        }
+        if (try std.text.from_utf8_slice(text[lo..hi])).ok() is .Some(matched_str) {
+            if special_vocab_id_of_str(bpe.special, matched_str) is .Some(id) {
+                if allowed_mask[id.to_u64()] {
+                    return .Some((lo, hi, special_vocab_rank_of_id(bpe.special, id)))
+                }
+            }
+        }
+        // If another allowed special token shares prefix at `lo`, check it before advancing.
+        if has_overlap {
+            let best_hi: u64 = 0
+            let best_rank: u32 = 0
+            let found_overlap = false
+            for sid in 0..allowed_mask.len() {
+                if allowed_mask[sid] {
+                    let tok_bytes: [u8] = special_vocab_token_of_id(bpe.special, sid.to_u32())
+                    let tlen = tok_bytes.len()
+                    if tlen > 0 && lo + tlen <= n && bytes_eq(text[lo..(lo + tlen)], tok_bytes) {
+                        if !found_overlap || lo + tlen > best_hi {
+                            found_overlap = true
+                            best_hi = lo + tlen
+                            best_rank = special_vocab_rank_of_id(bpe.special, sid.to_u32())
+                        }
+                    }
+                }
+            }
+            if found_overlap {
+                return .Some((lo, best_hi, best_rank))
+            }
+        }
+        start_find = next_char_boundary(text, lo)
+    }
+    .None
+}
+
+/// Encodes valid UTF-8 `text` with `allowed_mask` (per special token id).
+/// Returns `(tokens, last_piece_token_len)`.
+pub fn core_bpe_encode_with_mask(
+    bpe: CoreBPE,
+    text: [u8],
+    allowed_mask: [bool],
+    any_allowed: bool,
+) -> (Vec<u32>, u64) fails { EncodeError } {
+    let out: Vec<u32> = Vec.with_capacity(text.len() / 3 + 8)
+    if !any_allowed {
+        let last_len = encode_ordinary_span_into(bpe, text, 0, text.len(), mut out)?
+        return (move out, last_len)
+    }
+
+    let start: u64 = 0
+    let last_piece_token_len: u64 = 0
+    let n = text.len()
+    loop {
+        let next_special = find_next_allowed_special(bpe, text, start, allowed_mask)
+        let end = match next_special {
+            .Some((lo, _, _)) => lo,
+            .None => n,
+        }
+        if end > start {
+            last_piece_token_len = encode_ordinary_span_into(bpe, text, start, end, mut out)?
+        }
+        match next_special {
+            .Some((_, hi, rank)) => {
+                out.push(rank)
+                start = hi
+                last_piece_token_len = 0
+            }
+            .None => break,
+        }
+    }
+    (move out, last_piece_token_len)
+}
+
+/// Mirrors upstream `CoreBPE::_increase_last_piece_token_len` for whitespace-splitting stability.
+priv fn is_all_space_token(bpe: CoreBPE, token: u32) -> bool {
+    let .Some(tb) = vocab_decode(bpe.vocab, token) else { return false }
+    for i in 0..tb.len() {
+        let b = tb[i]
+        if b != ' ' && b != '\n' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn increase_last_piece_token_len(
+    bpe: CoreBPE,
+    tokens: [u32],
+    last_piece_token_len: u64,
+) -> u64 {
+    let l = last_piece_token_len
+    let n = tokens.len()
+    if l > 0 && l <= n && is_all_space_token(bpe, tokens[n - l]) {
+        while l < n && is_all_space_token(bpe, tokens[n - l - 1]) {
+            l += 1
+        }
+    }
+    l
+}
+
+/// Encodes arbitrary bytes (possibly invalid/truncated UTF-8), matching upstream `_encode_bytes`.
+pub fn core_bpe_encode_bytes(bpe: CoreBPE, bytes: [u8]) -> Vec<u32> fails { EncodeError } {
+    let valid_up_to = utf8_valid_up_to(bytes)
+    if valid_up_to == bytes.len() {
+        return core_bpe_encode_ordinary(bpe, bytes)?
+    }
+
+    let empty_mask: [bool; 0] = []
+    let (tokens, raw_last_len) = core_bpe_encode_with_mask(
+        bpe,
+        bytes[0..valid_up_to],
+        empty_mask,
+        false,
+    )?
+    let last_len = increase_last_piece_token_len(bpe, tokens.view_of(), raw_last_len)
+
+    let unstable_bytes: Vec<u8> = []
+    if !tokens.is_empty() && last_len > 0 {
+        let tail_start = tokens.len() - last_len
+        let decoded = try { core_bpe_decode_bytes(bpe, tokens.view_of()[tail_start..tokens.len()])? } catch {
+            DecodeKeyError { token } => fail EncodeError { message: "Invalid token ${token}" },
+        }
+        unstable_bytes = move decoded
+        for i in valid_up_to..bytes.len() {
+            unstable_bytes.push(bytes[i])
+        }
+        tokens.truncate(tail_start)
+    } else {
+        for i in valid_up_to..bytes.len() {
+            unstable_bytes.push(bytes[i])
+        }
+    }
+
+    if !unstable_bytes.is_empty() {
+        let uview = unstable_bytes.view_of()
+        let direct = vocab_get(bpe.vocab, uview)
+        if direct != NO_RANK {
+            tokens.push(direct)
+        } else {
+            byte_pair_encode_into(bpe.vocab, uview, mut tokens)?
+        }
+    }
+    tokens
+}
+
+/// Result of `core_bpe_encode_with_unstable`.
+pub struct UnstableResult {
+    pub tokens: Vec<u32>
+    pub completions: Vec<Vec<u32>>
+}
+
+priv fn cmp_rank_vec(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0..m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn eq_rank_vec(a: Vec<u32>, b: Vec<u32>) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Exact port of upstream `CoreBPE::_encode_unstable_native`.
+pub fn core_bpe_encode_with_unstable(
+    bpe: CoreBPE,
+    text: [u8],
+    allowed_mask: [bool],
+    any_allowed: bool,
+) -> UnstableResult fails { EncodeError } {
+    let (tokens, raw_last_len) = core_bpe_encode_with_mask(bpe, text, allowed_mask, any_allowed)?
+    if raw_last_len == 0 {
+        return UnstableResult { tokens: move tokens, completions: [] }
+    }
+    let last_len = increase_last_piece_token_len(bpe, tokens.view_of(), raw_last_len)
+    let tail_start = tokens.len() - last_len
+    let unstable_bytes = try { core_bpe_decode_bytes(bpe, tokens.view_of()[tail_start..tokens.len()])? } catch {
+        DecodeKeyError { token } => fail EncodeError { message: "Invalid token ${token}" },
+    }
+    tokens.truncate(tail_start)
+
+    let raw_completions: Vec<Vec<u32>> = []
+    let ulen = unstable_bytes.len()
+    if ulen == 0 {
+        return UnstableResult { tokens: move tokens, completions: [] }
+    }
+
+    let uview = unstable_bytes.view_of()
+    let n_vocab = vocab_len(bpe.vocab)
+
+    // 1) All single tokens starting with unstable_bytes.
+    let point = vocab_partition_point(bpe.vocab, uview)
+    while point < n_vocab && bytes_starts_with(vocab_sorted_bytes(bpe.vocab, point), uview) {
+        let single: Vec<u32> = Vec.with_capacity(1)
+        single.push(vocab_sorted_rank(bpe.vocab, point))
+        raw_completions.push(move single)
+        point += 1
+    }
+
+    // 2) Straddling completions at every split point 1..ulen.
+    for i in 1..ulen {
+        let prefix: [u8] = uview[0..i]
+        let suffix: [u8] = uview[i..ulen]
+        let spoint = vocab_partition_point(bpe.vocab, suffix)
+        while spoint < n_vocab && bytes_starts_with(vocab_sorted_bytes(bpe.vocab, spoint), suffix) {
+            let tok_bytes = vocab_sorted_bytes(bpe.vocab, spoint)
+            let poss: Vec<u8> = Vec.with_capacity(i + tok_bytes.len())
+            for k in 0..i { poss.push(prefix[k]) }
+            for k in 0..tok_bytes.len() { poss.push(tok_bytes[k]) }
+
+            let pview = poss.view_of()
+            let encoded = if utf8_valid_up_to(pview) == pview.len() {
+                core_bpe_encode_ordinary(bpe, pview)?
+            } else {
+                byte_pair_encode(bpe.vocab, pview)?
+            }
+
+            let seq: Vec<u32> = []
+            let seq_len: u64 = 0
+            for k in 0..encoded.len() {
+                let tok = encoded[k]
+                seq.push(tok)
+                if vocab_decode(bpe.vocab, tok) is .Some(tb) {
+                    seq_len += tb.len()
+                }
+                if seq_len >= ulen { break }
+            }
+            raw_completions.push(move seq)
+            spoint += 1
+        }
+    }
+
+    // 3) Trailing whitespace split fix (matching upstream `\s+(?!\S)` guard).
+    if ulen > 1 {
+        let (last_cp, last_bytes) = decode_last_utf8(uview)
+        if ulen > last_bytes {
+            if last_cp is .Some(cp) && is_unicode_whitespace(cp) {
+                let reencoded: Vec<u32> = []
+                byte_pair_encode_into(bpe.vocab, uview[0..(ulen - last_bytes)], mut reencoded)?
+                byte_pair_encode_into(bpe.vocab, uview[(ulen - last_bytes)..ulen], mut reencoded)?
+                raw_completions.push(move reencoded)
+            }
+        }
+    }
+
+    // Deduplicate completions via sort + unique (deterministic order).
+    raw_completions.sort_by { a, b => cmp_rank_vec(a, b) }
+    let completions: Vec<Vec<u32>> = Vec.with_capacity(raw_completions.len())
+    for item in move raw_completions {
+        let is_dup = if !completions.is_empty() {
+            eq_rank_vec(completions[completions.len() - 1], item)
+        } else {
+            false
+        }
+        if !is_dup {
+            completions.push(move item)
+        }
+    }
+
+    UnstableResult {
+        tokens: move tokens,
+        completions: move completions,
+    }
+}
+
+/// Returns total number of mergeable tokens in `bpe`.
+pub fn core_bpe_vocab_len(bpe: CoreBPE) -> u64 { vocab_len(bpe.vocab) }
+
+/// Returns total byte length of all mergeable tokens in `bpe`.
+pub fn core_bpe_sorted_total_bytes(bpe: CoreBPE) -> u64 {
+    let n = vocab_len(bpe.vocab)
+    let total: u64 = 0
+    for i in 0..n {
+        total += vocab_sorted_bytes(bpe.vocab, i).len()
+    }
+    total
+}
+
+/// Returns the `pos`-th lexicographically sorted mergeable token's byte slice.
+pub fn core_bpe_sorted_token_bytes(bpe: CoreBPE, pos: u64) -> [u8] from { bpe } {
+    vocab_sorted_bytes(bpe.vocab, pos)
+}
