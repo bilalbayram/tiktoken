@@ -28,6 +28,7 @@ jobs:
 
       - name: Blood check, lint, test, fuzz, and RT scrub
         run: |
+          blood pkg fetch
           blood check --all-errors
           blood lint core cabi
           blood test

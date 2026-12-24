@@ -6,6 +6,7 @@ include package.lock
 global-include py.typed
 recursive-include core *.blood
 recursive-include cabi *.blood
+recursive-include bench *.blood
 recursive-include c_ext *.c
 recursive-include scripts *.py
 recursive-include tests *.py
