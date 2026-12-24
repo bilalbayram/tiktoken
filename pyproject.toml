@@ -23,7 +23,7 @@ build-backend = "setuptools.build_meta"
 build-frontend = "build"
 build-verbosity = 1
 
-linux.before-all = "curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh && sh /tmp/blood-install.sh && rm -f /tmp/blood-install.sh && cd {project} && $HOME/.blood/bin/blood pkg fetch"
+linux.before-all = "dnf install -y clang lld && curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh && sh /tmp/blood-install.sh && rm -f /tmp/blood-install.sh && cd {project} && $HOME/.blood/bin/blood pkg fetch"
 linux.environment = { PATH = "$PATH:$HOME/.blood/bin", BLOOD_CPU = "generic" }
 macos.before-all = "curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh && sh /tmp/blood-install.sh && rm -f /tmp/blood-install.sh && cd {project} && $HOME/.blood/bin/blood pkg fetch"
 macos.environment = { PATH = "$PATH:$HOME/.blood/bin", MACOSX_DEPLOYMENT_TARGET = "15.0" }
