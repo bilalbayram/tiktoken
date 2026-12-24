@@ -11,7 +11,11 @@
 
 ### Benchmarks vs. Upstream Rust (`main`)
 
-Measured on Apple Silicon (`Darwin arm64`, Python 3.14.10, `blood 0.0.22`, `rustc 1.99.1`, 158,950 B mixed prose/code/Unicode corpus via `tools/bench_compare.py`):
+![Throughput comparison: blood tiktoken, tiktoken, and huggingface](perf.svg)
+
+*`gpt2` batch throughput across 1–64 threads on Apple Silicon (8-core `Darwin arm64`, Python 3.14.10): `blood tiktoken` (`blood 0.0.22`) vs. upstream Rust `tiktoken` (`rustc 1.99.1`) vs. HuggingFace `GPT2TokenizerFast` (`tokenizers==0.23.3`, `transformers==5.27.1`).*
+
+Detailed breakdown on a 158,950 B mixed prose/code/Unicode corpus via `tools/bench_compare.py`:
 
 | Benchmark | Rust (`main`) | Blood (`blood`) | Speedup |
 |---|---:|---:|---:|
@@ -66,12 +70,7 @@ Example code using `tiktoken` can be found in the
 
 ## Performance
 
-`tiktoken` is between 3-6x faster than a comparable open source tokeniser:
-
-![image](https://raw.githubusercontent.com/openai/tiktoken/main/perf.svg)
-
-Performance measured on 1GB of text using the GPT-2 tokeniser, using `GPT2TokenizerFast` from
-`tokenizers==0.13.2`, `transformers==4.24.0` and `tiktoken==0.2.0`.
+See the `gpt2` throughput chart (`perf.svg`) and full multi-encoding benchmark table above.
 
 
 ## Getting help
